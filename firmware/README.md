@@ -1,145 +1,268 @@
-# Firmware và thu dữ liệu Wi-Fi CSI — ESP32-S3
+# Firmware thu thập Wi-Fi CSI trên ESP32-S3 — 1 TX + 1 RX
 
-Phần firmware của FallDetection gồm một TX, hai RX và collector chạy trên Ubuntu. TX/RX dùng **ESP-IDF đúng v6.0.2**, target **esp32s3**. Hai project được cấu hình, build và nạp độc lập.
+Thư mục `firmware/` chứa firmware bộ phát ESP-NOW (TX), bộ thu CSI (RX) và chương trình thu dữ liệu trên Ubuntu. Cấu hình triển khai là **1 TX + 1 RX + máy Ubuntu**. RX dùng `APP_RX_NODE_ID=1`, được gọi là **RX1** trong log và CSV. Đầu ra là CSV chứa CSI thô để phục vụ các bước xử lý dữ liệu của dự án FallDetection.
 
-Người mới bắt đầu từ [README dự án](../README.md) và [hướng dẫn cộng tác/Git](../CONTRIBUTING.md). Các lệnh trong tài liệu này đều ghi rõ thư mục chạy.
+Quy trình triển khai: **cấu hình router → nạp TX, lấy STA MAC → nạp một RX với ID 1 → chạy collector → kiểm tra CSI của RX1**.
 
-## 1. Phạm vi hiện tại
+## 1. Kiến trúc và luồng dữ liệu
 
 ```text
-TX -- ESP-NOW --> RX1 -- UDP --┐
-          └----> RX2 -- UDP ---┴--> Router 2.4 GHz --> Ubuntu --> CSV
+ESP32-S3 TX ── ESP-NOW broadcast ──> ESP32-S3 RX1
+                                         |
+                                        UDP
+                                         v
+                                 Router/AP 2.4 GHz
+                                         |
+                                         v
+                                 Ubuntu collector
+                                         |
+                                         v
+                                    CSV 17 giây
 ```
 
-- TX phát probe `CSIP` tới RX qua ESP-NOW broadcast.
-- RX thu CSI, lọc theo STA MAC của TX và gửi UDP về Ubuntu. RX1/RX2 dùng chung mã nhưng khác node ID.
-- `host/collector.py` nhận CSI `WCS2`/`WCS1`, bỏ qua `WTX1`, có đếm ngược và ghi phiên CSV trong 17 giây.
-- Repo hiện chưa có checker capture, exporter MAT, mô hình AI hay cơ chế cảnh báo té ngã. Collector không tạo `.dat`.
+TX và RX đều kết nối Wi-Fi STA với router/AP trên cùng kênh 2.4 GHz. Probe ESP-NOW truyền trực tiếp từ TX đến RX; router chuyển tiếp UDP từ RX đến Ubuntu. Ubuntu phải truy cập được từ RX qua LAN.
 
-| Đường dẫn | Nội dung |
+| Thành phần | Hoạt động |
 |---|---|
-| [`wifi_csi_tx/`](wifi_csi_tx/README.md) | Firmware bộ phát, `main/probe.h` mã hóa probe |
-| [`wifi_csi_rx/`](wifi_csi_rx/README.md) | Firmware RX1/RX2, `main/protocol.h` mã hóa UDP |
-| [`host/`](host/README.md) | Collector và kiểm thử trong `tests/test_collector.py` |
-| `captures/` | Dữ liệu CSV cục bộ, được tạo khi thu và bỏ qua trong Git |
+| TX | Phát probe `CSIP` 16 byte bằng ESP-NOW broadcast, dùng HT20/MCS0/long GI |
+| RX1 | Lọc STA MAC của TX, nhận CSI HT-LTF và sự kiện probe, đưa vào queue rồi gửi UDP |
+| Ubuntu collector | Đọc `WCS2`/`WCS1`, bỏ qua `WTX1`, ghi CSI của RX1 vào CSV trong cửa sổ 17 giây |
 
-## 2. Chuẩn bị
+Firmware và collector vẫn hỗ trợ node ID `1` và `2`. Với cấu hình này, chỉ dùng **một RX có ID 1**; collector vẫn hiển thị cả RX1/RX2 và **RX2 bằng 0 là bình thường**. Không cần RX2 để hoàn tất phiên thu.
 
-- Ba board ESP32-S3 và cáp USB có dữ liệu nếu chạy đủ TX + RX1 + RX2.
-- Router Wi-Fi 2.4 GHz, kênh cố định, băng thông 20 MHz. TX và RX phải cùng kênh router; mặc định cấu hình kênh 6.
-- Ubuntu với Python 3.10+; collector chỉ dùng thư viện chuẩn.
-- ESP-IDF v6.0.2 và toolchain ESP32-S3 cho người build firmware. Xem [tài liệu ESP-IDF v6.0.2](https://docs.espressif.com/projects/esp-idf/en/v6.0.2/esp32s3/).
+Các chương trình trong thư mục này phục vụ thu dữ liệu; chưa có huấn luyện, suy luận AI hoặc cảnh báo té ngã. Collector hiện chỉ ghi CSV, chưa có checker capture, bộ chọn 52 sóng mang hay exporter MAT trong `firmware/host/`.
 
-Mở terminal và nạp môi trường ESP-IDF, đổi đường dẫn theo nơi đã cài:
+## 2. Cấu trúc thư mục
+
+```text
+firmware/
+├── README.md
+├── AGENTS.md                       # Hướng dẫn làm việc với mã nguồn
+├── wifi_csi_tx/                     # Project ESP-IDF độc lập cho TX
+│   ├── CMakeLists.txt
+│   ├── sdkconfig.defaults          # Cấu hình nền dùng chung
+│   └── main/
+│       ├── CMakeLists.txt
+│       ├── Kconfig.projbuild        # Wi-Fi, kênh và chu kỳ phát
+│       ├── main.c                  # Kết nối Wi-Fi và vòng lặp ESP-NOW
+│       └── probe.h                 # Mã hóa CSIP
+├── wifi_csi_rx/                     # Project ESP-IDF cho RX; triển khai node ID 1
+│   ├── CMakeLists.txt
+│   ├── sdkconfig.defaults          # Bật CSI, cấu hình queue và throttle
+│   └── main/
+│       ├── CMakeLists.txt
+│       ├── Kconfig.projbuild        # Node ID, MAC TX và đích UDP
+│       ├── main.c                  # Callback CSI/ESP-NOW và task gửi UDP
+│       └── protocol.h              # Mã hóa WCS2/WTX1, giải mã CSIP
+└── host/
+    ├── README.md
+    ├── collector.py                # Thu một phiên CSV
+    └── tests/test_collector.py     # Kiểm thử giao thức và phiên thu
+```
+
+Mỗi project TX/RX có `sdkconfig` cục bộ và thư mục `build/` riêng do ESP-IDF tạo. CSV mặc định được ghi dưới `captures/` theo thư mục chạy collector; cấu hình cục bộ, build và capture được bỏ qua trong Git.
+
+Tài liệu chi tiết: [TX](wifi_csi_tx/README.md) · [RX](wifi_csi_rx/README.md) · [Collector](host/README.md). Hướng dẫn chung của nhóm: [README dự án](../README.md) và [CONTRIBUTING](../CONTRIBUTING.md).
+
+README RX và collector vẫn có nội dung cho hai RX; theo cấu hình này, chỉ thực hiện phần TX và RX1.
+
+## 3. Chuẩn bị
+
+- **Hai board ESP32-S3**: một TX và một RX1.
+- Cáp USB có dữ liệu và nguồn ổn định cho các board.
+- Router/AP Wi-Fi 2.4 GHz, cố định kênh và băng thông 20 MHz. Kênh mặc định trong cấu hình TX/RX là `6`.
+- Ubuntu có IPv4 mà RX truy cập được qua LAN. Kiểm tra bằng `ip -4 addr`; dùng IP này làm đích UDP trên RX.
+- ESP-IDF **v6.0.2**, target **esp32s3**, để build TX/RX.
+- Python **3.10+** để chạy collector; chỉ dùng thư viện chuẩn. Kiểm thử encoder C cần thêm trình biên dịch `cc`.
+
+Nạp môi trường ESP-IDF trong terminal dùng để build, thay đường dẫn theo nơi cài:
 
 ```bash
 . ~/.espressif/v6.0.2/esp-idf/export.sh
 idf.py --version
 ```
 
-Mã TX/RX kiểm tra phiên bản lúc biên dịch. Không tự nâng ESP-IDF khi chưa đánh giá tương thích.
+TX có kiểm tra đúng ESP-IDF v6.0.2 và target ESP32-S3 lúc biên dịch. RX kiểm tra target và yêu cầu `CONFIG_ESP_WIFI_CSI_ENABLED=y`, đã đặt trong `sdkconfig.defaults`.
 
-## 3. Cấu hình và nạp TX
+### Chọn chu kỳ phát trước khi thu
+
+| Thông số | Giá trị chọn cho phiên thu | Ý nghĩa |
+|---|---|---|
+| TX `APP_TX_INTERVAL_MS` | `20` ms | Mục tiêu 50 probe/s |
+| RX `APP_MIN_CSI_INTERVAL_MS` | `0` ms để thu không giới hạn nhịp; `20` ms nếu chọn giới hạn | Giá trị dương bỏ CSI cách mẫu trước dưới khoảng thời gian này |
+| Collector `TARGET_RATE` | `50` CSI/s | Mục tiêu cho RX1 được in khi kết thúc phiên |
+| Collector `CAPTURE_SECONDS` | `17` giây | Thời lượng ghi, không tính đếm ngược |
+
+Nếu thu theo mục tiêu **50 probe/s**, đặt `APP_TX_INTERVAL_MS=20` trong `menuconfig`, build và nạp lại TX. Mặc định Kconfig là TX `10` ms và RX `0` ms, còn `sdkconfig.defaults` và `sdkconfig` cục bộ có thể đặt giá trị khác. Kiểm tra cấu hình thực tế trên cả TX/RX; đối chiếu thêm log `TX interval=... ms` khi chạy. Thay đổi `sdkconfig.defaults` không tự cập nhật `sdkconfig` đã có.
+
+Nhịp phát probe không bảo đảm nhịp nhận CSI. Giới hạn 20 ms tại RX có thể bỏ mẫu khi các gói đến quá gần nhau. Collector không giảm mẫu, nội suy hoặc kéo dài phiên để đạt đủ số mẫu. Với 50 CSI/s thực nhận, một phiên 17 giây có khoảng 850 dòng từ RX1.
+
+## 4. Cấu hình, build và nạp TX
 
 Từ thư mục gốc `FallDetection/`:
 
 ```bash
 cd firmware/wifi_csi_tx
-# Chỉ dùng lần đầu khi chưa có sdkconfig, trước khi nhập cấu hình:
+# Chỉ chạy khi khởi tạo project, trước khi nhập cấu hình cục bộ:
 idf.py set-target esp32s3
 idf.py menuconfig
 ```
 
-Trong menu **CSI probe transmitter**, nhập SSID/mật khẩu Wi-Fi, kênh router và chu kỳ phát. Lưu cấu hình vào `sdkconfig` cục bộ, rồi:
+Nếu đã có `sdkconfig` đúng target, mở thẳng `idf.py menuconfig`. `set-target` tái tạo cấu hình, không cần chạy lại mỗi lần build.
+
+Trong menu **CSI probe transmitter**, đặt:
+
+| Tùy chọn | Cách cấu hình |
+|---|---|
+| `APP_WIFI_SSID` | SSID router 2.4 GHz, bắt buộc nhập |
+| `APP_WIFI_PASSWORD` | Mật khẩu Wi-Fi; để trống nếu AP mở |
+| `APP_WIFI_CHANNEL` | Kênh cố định của router, mặc định `6` |
+| `APP_TX_INTERVAL_MS` | `20` ms cho mục tiêu 50 probe/s; mặc định Kconfig là `10` ms |
+
+Lưu rồi build và nạp, thay cổng theo board thực tế:
 
 ```bash
 idf.py build
 idf.py -p /dev/ttyACM0 flash monitor
 ```
 
-Đổi cổng serial theo board thực tế. Ghi lại **STA MAC** từ log `IMPORTANT TX STA MAC = ...` để cấu hình RX. Thoát monitor bằng **Ctrl+]**.
+Ghi lại **STA MAC của TX** từ dòng log:
 
-Mặc định `APP_TX_INTERVAL_MS=10`, tương đương mục tiêu phát 100 probe/giây. Collector hiện hiển thị mục tiêu 50 CSI/giây/RX; hai giá trị chưa thống nhất. Nếu nhóm chọn nhịp phát mục tiêu 50 probe/giây thì cấu hình TX 20 ms, nhưng vẫn phải đo CSI thực trên từng RX. Nhịp phát không bảo đảm nhịp nhận CSI; collector không tự điều chỉnh tốc độ dữ liệu.
+```text
+IMPORTANT TX STA MAC = <MAC thực của TX>
+```
 
-Xem thêm [README TX](wifi_csi_tx/README.md).
+TX chỉ phát khi đã nhận IP, kênh router đúng cấu hình và gói gửi trước đã có callback. Khi Wi-Fi ngắt, TX tạm dừng phát và tự kết nối lại. Log mỗi 10 giây có `submitted`, `errors`, `mac_fail`, `skipped`; `submitted` tăng chỉ cho biết API đã chấp nhận yêu cầu gửi.
 
-## 4. Cấu hình và nạp RX1/RX2
+Thoát monitor bằng **Ctrl+]** trước khi chuyển sang nạp board khác.
 
-Từ thư mục TX ở bước trên:
+## 5. Cấu hình, build và nạp một RX (RX1)
+
+Từ thư mục gốc `FallDetection/`, vào project RX:
 
 ```bash
-cd ../wifi_csi_rx
-# Chỉ chạy lần đầu khi chưa có sdkconfig:
+cd firmware/wifi_csi_rx
+# Chỉ chạy lần đầu nếu chưa có sdkconfig đúng target:
 idf.py set-target esp32s3
 idf.py menuconfig
 ```
 
-Trong menu **CSI receiver**, cấu hình:
+Trong menu **CSI receiver**, đặt:
 
-| Tùy chọn | Giá trị |
+| Tùy chọn | Giá trị cần dùng |
 |---|---|
-| `APP_RX_NODE_ID` | `1` cho RX1, `2` cho RX2 |
-| `APP_WIFI_SSID`, `APP_WIFI_PASSWORD` | Router 2.4 GHz đang dùng |
+| `APP_RX_NODE_ID` | **`1`**, dùng cho RX duy nhất của hệ thống |
+| `APP_WIFI_SSID`, `APP_WIFI_PASSWORD` | Thông tin router đang dùng |
 | `APP_WIFI_CHANNEL` | Cùng kênh router/TX |
-| `APP_TX_MAC` | STA MAC thật từ log TX, không dùng MAC ví dụ |
-| `APP_SERVER_IP` | IPv4 thật của Ubuntu; kiểm tra trên Ubuntu bằng `ip -4 addr` |
-| `APP_SERVER_PORT` | `5005`, trùng collector |
-| `APP_MIN_CSI_INTERVAL_MS` | `0` để không throttle |
-| `APP_QUEUE_DEPTH` | Mặc định `128` |
+| `APP_TX_MAC` | STA MAC thật lấy từ log TX; mặc định toàn số 0 sẽ bị từ chối |
+| `APP_SERVER_IP` | IPv4 thật của Ubuntu; thay giá trị mẫu `192.168.1.100` |
+| `APP_SERVER_PORT` | `5005`, trùng cổng collector |
+| `APP_MIN_CSI_INTERVAL_MS` | `0` để thu không giới hạn nhịp; nếu dùng `20` ms, ghi rõ trong thông tin phiên thu |
+| `APP_QUEUE_DEPTH` | Mặc định `128`, dùng chung cho CSI và sự kiện probe |
 
-Với node ID **1**, build rồi nạp RX1:
+Với node ID **1**, lưu cấu hình rồi nạp RX1:
 
 ```bash
 idf.py build
 idf.py -p /dev/ttyACM1 flash monitor
 ```
 
-Thoát monitor bằng **Ctrl+]**. Đổi node ID sang **2** bằng `idf.py menuconfig`, lưu, build lại và nạp RX2:
+Chỉ nạp **một board RX** với node ID **1**. Nếu `build/` còn binary từ lần cấu hình ID 2 trước đó, chọn lại ID 1 rồi build trước khi flash. Không cần chạy lại `set-target` khi chỉnh cấu hình.
 
-```bash
-idf.py menuconfig
-idf.py build
-idf.py -p /dev/ttyACM2 flash monitor
-```
+Trên RX, kiểm tra log `RX1 filter TX=...`, sau đó xác nhận `Got IP: ...` và `Wi-Fi ready on channel ...`. Nếu router sai kênh cấu hình, RX vô hiệu hóa thu. Callback chỉ đưa gói vào queue; task `udp_worker` thực hiện gửi UDP và báo thống kê mỗi 5 giây. Thoát monitor bằng **Ctrl+]**.
 
-Cổng serial chỉ là ví dụ. Mỗi lần đổi node ID phải build lại trước khi flash. `build/` chứa binary gần nhất; muốn nạp lại RX1 phải đổi ID về 1 rồi build/nạp lại. Không chạy lại `set-target` để đổi RX1/RX2 vì lệnh này tái tạo cấu hình.
+## 6. Thu một phiên CSV trên Ubuntu
 
-Xem thêm [README RX](wifi_csi_rx/README.md). Không dùng `0.0.0.0` làm IP đích của RX; đó chỉ là địa chỉ lắng nghe phía collector.
-
-## 5. Thu một phiên CSV
-
-Mở terminal khác, từ thư mục gốc `FallDetection/`:
+Mở terminal khác từ thư mục gốc `FallDetection/`:
 
 ```bash
 cd firmware
 python3 host/collector.py --bind 0.0.0.0 --port 5005 \
-  --out captures/trial01 --countdown 5
+  --out captures/rx1_trial01 --countdown 5
 ```
 
-Chương trình đếm ngược 5 giây, ghi 17 giây rồi tự đóng `captures/trial01.csv`. Bỏ `--countdown` nếu muốn nhập tương tác. Dùng tên mới cho mỗi trial: tệp đã tồn tại sẽ bị từ chối, không ghi đè hoặc ghi nối. **Ctrl+C** trong lúc ghi sẽ giữ phần CSV đã thu.
+Collector mở UDP, đếm ngược 5 giây, loại dữ liệu tồn trước phiên rồi ghi 17 giây vào `firmware/captures/rx1_trial01.csv` (do lệnh trên chạy trong `firmware/`). `0.0.0.0` là địa chỉ lắng nghe trên Ubuntu; RX phải gửi tới IPv4 thật của máy này.
 
-CSV gồm đúng sáu cột: `timestamp`, `csi_seq`, `node_id`, `mac`, `len`, `buf`. `timestamp` là microsecond cục bộ của RX; `buf` giữ danh sách I/Q có dấu theo thứ tự Q rồi I. CSV hiện không lưu đầy đủ metadata PHY/cờ invalid mà parser nhận được; xem thống kê và giới hạn trong [README collector](host/README.md) trước khi dùng dữ liệu cho AI.
+- Bỏ `--countdown` để nhập số giây tương tác; dùng `--countdown 0` để bắt đầu ngay.
+- Bỏ `--out` để tạo tên `captures/trial_YYYYMMDD_HHMMSS.csv`.
+- File đã tồn tại bị từ chối; mỗi trial dùng một tên mới.
+- Trong lúc ghi, chương trình báo số CSI riêng RX1/RX2 và flush file khoảng mỗi giây. Kiểm tra số CSI của RX1; RX2 phải bằng 0. Collector không có tùy chọn lọc riêng RX1, nên chỉ bật RX duy nhất này khi thu.
+- **Ctrl+C** trong lúc ghi giữ phần CSV đã thu; nhấn khi nhập/đếm ngược sẽ hủy trước khi tạo file.
+- Không nhận CSI vẫn kết thúc đúng hạn và tạo CSV chỉ có header. Hoàn tất phiên không đồng nghĩa thu được dữ liệu sử dụng được.
 
-Kiểm tra sau mỗi phiên:
+### Giao thức và điều kiện nhận CSI
 
-- Có CSI từ cả RX1 và RX2, phân biệt bằng node ID 1/2.
-- Số lượng và tốc độ CSI thực của từng RX đáp ứng cấu hình thử nghiệm đã thống nhất.
-- Xem số gói lỗi/cờ invalid ở collector và `q_drop`, `send_fail` trên RX.
-- Chỉ có `WTX1` chưa chứng minh thu được CSI. Sequence và timestamp hai RX là cục bộ; không ghép trực tiếp bằng giá trị bằng nhau.
+Các số nguyên nhiều byte trên đường truyền được mã hóa **little endian**.
 
-Nếu không có UDP, kiểm tra IP Ubuntu, cổng 5005, firewall, cùng mạng và Client Isolation trên AP. Dữ liệu đo cần kèm ghi chú cấu hình, nhãn hoạt động và điều kiện thử nghiệm ở nơi lưu dữ liệu của nhóm.
+| Gói | Nội dung | Xử lý tại collector |
+|---|---|---|
+| `CSIP` | Probe ESP-NOW 16 byte: magic, sequence TX, thời gian cục bộ TX | RX giải mã để tạo `WTX1` |
+| `WCS2` | Header 40 byte + 128 byte I/Q; profile 1, HT20/MCS0/long GI | Kiểm tra cấu trúc/metadata rồi ghi CSI vào CSV |
+| `WCS1` | Giao thức CSI cũ: header 32 byte + I/Q | Vẫn được parser hỗ trợ để tương thích dữ liệu cũ |
+| `WTX1` | Sự kiện RX nhận probe, 34 byte | Đếm số sự kiện đã bỏ qua, không ghi vào CSV |
 
-## 6. Kiểm thử khi phát triển
+RX hiện chỉ chấp nhận CSI từ đúng MAC TX và kênh đã cấu hình, có 128 byte I/Q, `sig_mode=1`, `cwb=0`, `mcs=0`, `stbc=0`, `secondary_channel=0`, `sgi=0`, `rx_state=0`. Cấu hình CSI chỉ bật HT-LTF. Giới hạn buffer chung 512 byte trong `protocol.h` không có nghĩa callback chấp nhận mọi độ dài đến 512 byte.
 
-Từ thư mục gốc `FallDetection/`, chạy:
+### Định dạng CSV
+
+```text
+timestamp,csi_seq,node_id,mac,len,buf
+```
+
+| Cột | Ý nghĩa |
+|---|---|
+| `timestamp` | `rx_local_us`: thời gian cục bộ của RX, microsecond |
+| `csi_seq` | Bộ đếm CSI uint32 của RX1; reset khi khởi động lại và có thể quay vòng |
+| `node_id` | `1` trong cấu hình một RX; parser vẫn hỗ trợ ID `2` |
+| `mac` | MAC nguồn TX |
+| `len` | Số byte I/Q, không gồm header; WCS2 hiện là `128` |
+| `buf` | Mảng JSON số nguyên có dấu `[-128,127]`, thứ tự `[Q0,I0,Q1,I1,...]` |
+
+`128` byte tương ứng 64 cặp Q/I thô. Collector chưa chuyển sang biên độ, chọn sóng mang hoặc chuẩn hóa. CSV sáu cột không giữ RSSI, noise, metadata PHY hay timestamp driver có trong WCS2.
+
+CSI có cờ `first_word_invalid` vẫn được giữ nguyên buffer và tính vào số dòng đã ghi; terminal báo tổng số mẫu có cờ nhưng CSV không lưu cờ theo từng dòng. Vì vậy, bản ghi qua kiểm tra cấu trúc chưa bảo đảm mọi giá trị CSI đều dùng được cho mô hình.
+
+`timestamp` là thời gian cục bộ của RX1, không phải UTC. Sequence CSI không phải sequence probe TX; `WCS2` và `WTX1` không được bảo đảm có quan hệ 1:1. Cấu hình một RX chỉ dùng dữ liệu RX1, không cần ghép mẫu giữa các RX.
+
+## 7. Kiểm tra sau khi triển khai
+
+Bật **TX + RX1**, kiểm tra Wi-Fi, MAC TX và đích UDP rồi thu một trial mới.
+
+- Xác nhận CSV có dòng CSI với **`node_id=1`**; RX2 bằng 0 trên terminal là đúng với cấu hình này. Nếu xuất hiện ID 2, kiểm tra cấu hình RX hoặc board khác đang gửi vào cùng cổng.
+- Đọc số CSI và tốc độ trung bình của RX1, đối chiếu chu kỳ TX và giới hạn nhịp RX đã chọn.
+- Xem số gói lỗi, `WTX1` bị bỏ qua và CSI có cờ invalid đầu trên terminal collector.
+- Xem log RX: `q_drop` là số gói không vào được queue; `send_fail` là lỗi socket/gửi; `invalid_csi` là CSI không đạt điều kiện; `malformed_tx` là probe lỗi; `offline_drop` là gói bị bỏ khi mạng chưa sẵn sàng. `sent` tính cả CSI và sự kiện probe.
+- Ghi kèm nhãn hoạt động, bố trí TX/RX, kênh, chu kỳ phát, cấu hình và thời điểm thử nghiệm khi lưu dataset.
+
+Chỉ nhận `WTX1`, TX báo gửi thành công hoặc RX có `sent` tăng đều chưa chứng minh có CSI. Build và kiểm thử host cần được báo riêng với kết quả đo radio trên board thật.
+
+CSV từ RX1 là nguồn dữ liệu cho hướng phát triển mô hình CNN-BiLSTM trên Ubuntu. Tiền xử lý và suy luận chưa được triển khai trong repo; cửa sổ thu 17 giây không tự xác định độ dài đầu vào của mô hình. Xem [README dự án](../README.md) về hướng phát triển AI dùng một RX.
+
+## 8. Sự cố thường gặp
+
+| Biểu hiện | Hướng kiểm tra |
+|---|---|
+| Build TX báo sai phiên bản/target | Nạp môi trường ESP-IDF v6.0.2, kiểm tra target ESP32-S3 |
+| TX không phát hoặc RX không thu | Xem kết nối Wi-Fi, IP và kênh thực tế của router; cố định kênh trùng `APP_WIFI_CHANNEL` |
+| RX báo `Invalid RX configuration` | Kiểm tra SSID, độ dài mật khẩu, STA MAC TX hợp lệ và IPv4 collector |
+| Không có UDP trên Ubuntu | Kiểm tra IP đích trên RX, cổng, firewall và Client Isolation của AP |
+| Chỉ có WTX1, không có CSI | Kiểm tra MAC TX, callback CSI và điều kiện PHY HT20/MCS0/long GI trên phần cứng |
+| Collector hiển thị RX2 bằng 0 | Bình thường khi chỉ dùng RX1; kiểm tra RX1 có CSI |
+| Chỉ có dữ liệu ID 2 | Đặt `APP_RX_NODE_ID=1` trên RX đang dùng, build rồi flash lại |
+| CSI ít hoặc queue drop tăng | Kiểm tra throttle, `q_drop`, `send_fail`, nhiễu Wi-Fi và nhịp gửi TX |
+| Collector báo file đã tồn tại | Đặt tên trial mới; collector không ghi đè hoặc ghi nối |
+| Collector báo cổng đang được dùng | Dừng collector cũ hoặc chọn cổng khác và cấu hình RX tương ứng |
+
+## 9. Kiểm thử khi phát triển
+
+Từ thư mục gốc `FallDetection/`:
 
 ```bash
 python3 -m unittest discover -s firmware/host/tests -v
 python3 -m py_compile firmware/host/collector.py
+python3 firmware/host/collector.py --help
 ```
 
-Kiểm thử dùng thư viện chuẩn, có UDP loopback và phiên thu đủ 17 giây. Cần `cc` để chạy bài đối chiếu encoder C; nếu thiếu sẽ bị skip. Không cần board để chạy các test này.
+Bộ test kiểm tra parser WCS1/WCS2/WTX1, dữ liệu I/Q có dấu, encoder C, sáu cột CSV, bảo vệ file cũ, loại gói trước phiên, Ctrl+C và UDP loopback với phiên đủ 17 giây. Cần quyền mở socket loopback; test encoder C bị skip nếu thiếu `cc`.
 
-Khi sửa TX/RX, chạy `idf.py build` trong project tương ứng với môi trường ESP-IDF đã nạp. Build và test host không thay cho đo radio trên board thật; báo riêng kết quả phần mềm và phần cứng trong PR.
-
-Giữ Wi-Fi trong `sdkconfig` cục bộ; không sửa `build/config/sdkconfig.h` tự sinh hoặc đưa mật khẩu vào `sdkconfig.defaults`. Chỉ thử nghiệm trên LAN tin cậy vì ESP-NOW broadcast và UDP hiện không mã hóa.
+Khi sửa TX/RX, chạy `idf.py build` trong project tương ứng sau khi nạp môi trường ESP-IDF. Giữ SSID/mật khẩu riêng trong `sdkconfig` cục bộ, không đưa vào `sdkconfig.defaults` dùng chung và không sửa `build/config/sdkconfig.h` tự sinh. ESP-NOW broadcast và UDP hiện không mã hóa; sử dụng trên LAN tin cậy.
