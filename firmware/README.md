@@ -1,6 +1,6 @@
 # Firmware thu thập Wi-Fi CSI trên ESP32-S3 — 1 TX + 1 RX
 
-Thư mục `firmware/` chứa firmware bộ phát ESP-NOW (TX), bộ thu CSI (RX) và chương trình thu dữ liệu trên Ubuntu. Cấu hình triển khai là **1 TX + 1 RX + máy Ubuntu**. RX dùng `APP_RX_NODE_ID=1`, được gọi là **RX1** trong log và CSV. Đầu ra là CSV chứa CSI thô để phục vụ các bước xử lý dữ liệu của dự án FallDetection.
+Thư mục `firmware/` chứa firmware bộ phát ESP-NOW (TX), bộ thu CSI (RX) và các công cụ nhận dữ liệu trên Ubuntu. Cấu hình triển khai là **1 TX + 1 RX + máy Ubuntu**. RX dùng `APP_RX_NODE_ID=1`, được gọi là **RX1** trong log và CSV. Dữ liệu CSI có thể được ghi thành CSV theo phiên hoặc nhận liên tục trong RAM để phục vụ xử lý của dự án FallDetection.
 
 Quy trình triển khai: **cấu hình router → nạp TX, lấy STA MAC → nạp một RX với ID 1 → chạy collector → kiểm tra CSI của RX1**.
 
@@ -30,7 +30,7 @@ TX và RX đều kết nối Wi-Fi STA với router/AP trên cùng kênh 2.4 GHz
 
 Firmware và collector vẫn hỗ trợ node ID `1` và `2`. Với cấu hình này, chỉ dùng **một RX có ID 1**; collector vẫn hiển thị cả RX1/RX2 và **RX2 bằng 0 là bình thường**. Không cần RX2 để hoàn tất phiên thu.
 
-Các chương trình trong thư mục này phục vụ thu dữ liệu; chưa có huấn luyện, suy luận AI hoặc cảnh báo té ngã. Collector hiện chỉ ghi CSV, chưa có checker capture, bộ chọn 52 sóng mang hay exporter MAT trong `firmware/host/`.
+Firmware trên ESP32-S3 đảm nhiệm phát/thu và truyền dữ liệu; AI chạy trên máy tính. `host/collector.py` ghi CSV theo phiên 17 giây, còn `host/realtime.py` nhận WCS2 liên tục trong RAM và hỗ trợ adapter model tùy chọn. Luồng LIVE v20, API và ứng dụng Flutter nằm trong `model/` và `app/`; xem [README chính](../README.md). Collector không tự chạy model, chọn sóng mang hoặc xuất MAT.
 
 ## 2. Cấu trúc thư mục
 
@@ -56,15 +56,17 @@ firmware/
 │       └── protocol.h              # Mã hóa WCS2/WTX1, giải mã CSIP
 └── host/
     ├── README.md
-    ├── collector.py                # Thu một phiên CSV
-    └── tests/test_collector.py     # Kiểm thử giao thức và phiên thu
+    ├── collector.py                # Thu một phiên CSV 17 giây
+    ├── realtime.py                 # Nhận liên tục trong RAM, adapter tùy chọn
+    ├── REALTIME.md                 # Hợp đồng adapter model
+    └── tests/
+        ├── test_collector.py       # Giao thức và phiên thu
+        └── test_realtime.py        # Buffer, adapter và worker
 ```
 
-Mỗi project TX/RX có `sdkconfig` cục bộ và thư mục `build/` riêng do ESP-IDF tạo. CSV mặc định được ghi dưới `captures/` theo thư mục chạy collector; cấu hình cục bộ, build và capture được bỏ qua trong Git.
+Mỗi project TX/RX có `sdkconfig` cục bộ và thư mục `build/` riêng do ESP-IDF tạo. CSV mặc định được ghi dưới `captures/` theo thư mục chạy collector; cấu hình cục bộ, build và capture được bỏ qua trong Git. Thư mục `firmware/.vscode/` là cấu hình editor cục bộ và được loại khỏi Git bằng `firmware/.gitignore`.
 
-Tài liệu chi tiết: [TX](wifi_csi_tx/README.md) · [RX](wifi_csi_rx/README.md) · [Collector](host/README.md). Hướng dẫn chung của nhóm: [README dự án](../README.md) và [CONTRIBUTING](../CONTRIBUTING.md).
-
-README RX và collector vẫn có nội dung cho hai RX; theo cấu hình này, chỉ thực hiện phần TX và RX1.
+Tài liệu chi tiết: [TX](wifi_csi_tx/README.md) · [RX](wifi_csi_rx/README.md) · [CSI Host](host/README.md) · [Receiver và adapter](host/REALTIME.md) · [README dự án](../README.md).
 
 ## 3. Chuẩn bị
 
@@ -88,8 +90,8 @@ TX có kiểm tra đúng ESP-IDF v6.0.2 và target ESP32-S3 lúc biên dịch. R
 
 | Thông số | Giá trị chọn cho phiên thu | Ý nghĩa |
 |---|---|---|
-| TX `APP_TX_INTERVAL_MS` | `20` ms | Mục tiêu 50 probe/s |
-| RX `APP_MIN_CSI_INTERVAL_MS` | `0` ms để thu không giới hạn nhịp; `20` ms nếu chọn giới hạn | Giá trị dương bỏ CSI cách mẫu trước dưới khoảng thời gian này |
+| TX `APP_TX_INTERVAL_MS` | `20` ms trong `sdkconfig.defaults`; Kconfig là `10` ms | 20 ms hướng tới 50 probe/s |
+| RX `APP_MIN_CSI_INTERVAL_MS` | `20` ms trong `sdkconfig.defaults`; Kconfig là `0` ms | Giá trị dương bỏ CSI cách mẫu trước dưới khoảng thời gian này; chọn 0 nếu cần thu không throttle |
 | Collector `TARGET_RATE` | `50` CSI/s | Mục tiêu cho RX1 được in khi kết thúc phiên |
 | Collector `CAPTURE_SECONDS` | `17` giây | Thời lượng ghi, không tính đếm ngược |
 
@@ -176,12 +178,11 @@ Trên RX, kiểm tra log `RX1 filter TX=...`, sau đó xác nhận `Got IP: ...`
 Mở terminal khác từ thư mục gốc `FallDetection/`:
 
 ```bash
-cd firmware
-python3 host/collector.py --bind 0.0.0.0 --port 5005 \
+python3 firmware/host/collector.py --bind 0.0.0.0 --port 5005 \
   --out captures/rx1_trial01 --countdown 5
 ```
 
-Collector mở UDP, đếm ngược 5 giây, loại dữ liệu tồn trước phiên rồi ghi 17 giây vào `firmware/captures/rx1_trial01.csv` (do lệnh trên chạy trong `firmware/`). `0.0.0.0` là địa chỉ lắng nghe trên Ubuntu; RX phải gửi tới IPv4 thật của máy này.
+Collector mở UDP, đếm ngược 5 giây, loại dữ liệu tồn trước phiên rồi ghi 17 giây vào `captures/rx1_trial01.csv` tính từ thư mục gốc repo. `0.0.0.0` là địa chỉ lắng nghe trên Ubuntu; RX phải gửi tới IPv4 thật của máy này.
 
 - Bỏ `--countdown` để nhập số giây tương tác; dùng `--countdown 0` để bắt đầu ngay.
 - Bỏ `--out` để tạo tên `captures/trial_YYYYMMDD_HHMMSS.csv`.
@@ -236,7 +237,18 @@ Bật **TX + RX1**, kiểm tra Wi-Fi, MAC TX và đích UDP rồi thu một tria
 
 Chỉ nhận `WTX1`, TX báo gửi thành công hoặc RX có `sent` tăng đều chưa chứng minh có CSI. Build và kiểm thử host cần được báo riêng với kết quả đo radio trên board thật.
 
-CSV từ RX1 là nguồn dữ liệu cho hướng phát triển mô hình CNN-BiLSTM trên Ubuntu. Tiền xử lý và suy luận chưa được triển khai trong repo; cửa sổ thu 17 giây không tự xác định độ dài đầu vào của mô hình. Xem [README dự án](../README.md) về hướng phát triển AI dùng một RX.
+CSV từ RX1 là đầu vào cho pipeline CNN-BiLSTM trên Ubuntu. Mã tiền xử lý và suy luận v20 hiện có trong `model/`; cần chuẩn bị đúng checkpoint và thống kê chuẩn hóa. Thời lượng collector 17 giây là giới hạn phiên thu, không phải quy tắc chung cho mọi model; pipeline v20 hiện dùng 850 bước ở 50 Hz. Xem [README dự án](../README.md) để chạy REPLAY, LIVE, API và Flutter.
+
+### Kiểm tra luồng liên tục trong RAM
+
+Dừng collector trước khi chuyển sang receiver vì cùng sử dụng UDP 5005. Từ thư mục gốc repo:
+
+```bash
+python3 firmware/host/realtime.py --bind 0.0.0.0 --port 5005 \
+  --node-id 1 --window-seconds 5 --expected-rate 50
+```
+
+Receiver không ghi CSV và không có giới hạn 17 giây. Mặc định chỉ xuất JSON trạng thái với `ai=not_loaded`; cửa sổ 5 giây phục vụ thử receiver. Adapter model cho luồng này được mô tả trong [REALTIME.md](host/REALTIME.md). Nếu dùng tích hợp v20 sẵn có, chạy `model/live_csi_v20_continuous.py` theo README chính; không chạy đồng thời các bộ nhận trên cùng cổng.
 
 ## 8. Sự cố thường gặp
 
@@ -261,8 +273,9 @@ Từ thư mục gốc `FallDetection/`:
 python3 -m unittest discover -s firmware/host/tests -v
 python3 -m py_compile firmware/host/collector.py
 python3 firmware/host/collector.py --help
+python3 firmware/host/realtime.py --help
 ```
 
-Bộ test kiểm tra parser WCS1/WCS2/WTX1, dữ liệu I/Q có dấu, encoder C, sáu cột CSV, bảo vệ file cũ, loại gói trước phiên, Ctrl+C và UDP loopback với phiên đủ 17 giây. Cần quyền mở socket loopback; test encoder C bị skip nếu thiếu `cc`.
+Bộ test kiểm tra parser WCS1/WCS2/WTX1, dữ liệu I/Q có dấu, encoder C, sáu cột CSV, bảo vệ file cũ, loại gói trước phiên, Ctrl+C và UDP loopback với phiên đủ 17 giây. Các test realtime kiểm tra buffer, reset, sequence wrap, adapter, worker và loại kết quả quá hạn. Cần quyền mở socket loopback; test encoder C bị skip nếu thiếu `cc`.
 
 Khi sửa TX/RX, chạy `idf.py build` trong project tương ứng sau khi nạp môi trường ESP-IDF. Giữ SSID/mật khẩu riêng trong `sdkconfig` cục bộ, không đưa vào `sdkconfig.defaults` dùng chung và không sửa `build/config/sdkconfig.h` tự sinh. ESP-NOW broadcast và UDP hiện không mã hóa; sử dụng trên LAN tin cậy.

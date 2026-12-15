@@ -4,6 +4,9 @@ sdkconfig
 sdkconfig.old
 managed_components/
 
+# Cấu hình VS Code cục bộ tại thư mục firmware
+/.vscode/
+
 # Python
 __pycache__/
 *.pyc
