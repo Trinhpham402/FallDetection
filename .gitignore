@@ -25,3 +25,8 @@ captures/
 *.log
 .~lock.*#
 /firmware/df
+
+# Local model checkpoints and continuous recording sessions
+*.pth
+*.pt
+sessions/

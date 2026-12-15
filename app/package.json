@@ -1,0 +1,8 @@
+{
+  "name": "wifi-fall-monitor-netlify-functions",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {"test:alert": "node --test tools/fall-alert.test.mjs"},
+  "dependencies": {"@netlify/blobs": "^11.1.9"}
+}
